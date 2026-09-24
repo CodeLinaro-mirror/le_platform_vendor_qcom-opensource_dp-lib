@@ -79,16 +79,47 @@ typedef int (*csm_dp_cap_sg_msg_cb)(
 	enum csm_dp_channel ch,
 	size_t total_len);
 
+/** @brief capture filter callback function
+ *  @param handle - Handle for a csm_dp instance
+ *  @param cookie - cookie provided by user
+ *  @param iov - packet iovec, or the complete scatter-gather iovec list
+ *  @param iovcnt - number of entries in the packet/list. Always 1 for a
+ *      	  non-SG packet; for SG traffic, the full fragment count
+ *      	  of the complete scatter-gather message.
+ *  @param is_dl - true for downlink message
+ *  @param ch - Channel the message was captured on
+ *  @return true to select the complete packet/list, false to skip it
+ *
+ *  Called once for each non-SG packet and once for each complete
+ *  scatter-gather (SG) message. For SG traffic, the callback's verdict
+ *  applies to the complete group; partial SG capture is not supported.
+ *
+ *  The callback runs inline in the TX-calling or RX-polling context. It must
+ *  be fast, bounded, reentrant, lockless, non-blocking, allocation-free, and
+ *  must not call other csm_dp_* APIs. The iovec is valid only for the
+ *  duration of the callback; buffer ownership remains with the library or
+ *  application.
+ */
+typedef bool (*csm_dp_cap_filter_cb)(
+	uint16_t handle,
+	void *cookie,
+	const struct iovec *iov,
+	unsigned int iovcnt,
+	bool is_dl,
+	enum csm_dp_channel ch);
+
 /** @brief bitmap definition of flag in TX API
  *  @param CSM_DP_TX_FLAG_SG - indicate it is scatter-gather
  *  @param CSM_DP_TX_FLAG_DONT_FREE - the library shouldn't free the Tx buffers. The application
  *     must free the buffers later by either re-sending them with the flag cleared or by
  *     using csm_dp_free_unsent_txbuf().
  *  @param CSM_DP_TX_FLAG_MIRROR - request device to mirror the buffers into debug interface
+ *  @param CSM_DP_TX_FLAG_DONT_CAPTURE - supersedes the csm_dp_cap_filter_cb configuration.
  */
 #define CSM_DP_TX_FLAG_SG	0x10
 #define CSM_DP_TX_FLAG_DONT_FREE 0x20
 #define CSM_DP_TX_FLAG_MIRROR	0x40
+#define CSM_DP_TX_FLAG_DONT_CAPTURE	0x80
 
 /** @brief bitmap definition of flag in RX API
  *  @param CSM_DP_RX_FLAG_ALL - to receive all messages
@@ -124,6 +155,22 @@ struct csm_dp_cap_defcfg {
 struct csm_dp_cap_cb_ops {
 	csm_dp_cap_msg_cb msg_cb;
 	csm_dp_cap_sg_msg_cb sg_cb;
+};
+
+/**
+ * @brief
+ * Data structure for traffic capture callback operation, with per-packet
+ * capture filtering. See csm_dp_init_capture_v2().
+ *
+ * @param msg_cb - message callback
+ * @param sg_cb - scatter-gather message callback
+ * @param filter_cb - FAPI packet capture filter callback, see
+ *      	  csm_dp_cap_filter_cb
+ */
+struct csm_dp_cap_cb_ops_v2 {
+	csm_dp_cap_msg_cb msg_cb;
+	csm_dp_cap_sg_msg_cb sg_cb;
+	csm_dp_cap_filter_cb filter_cb;
 };
 
 /**
@@ -404,6 +451,7 @@ void csm_dp_free_unsent_txbuf(uint16_t handle, void *bufptr);
  * by CSM_DP_MAX_SG_IOV_SIZE macro.
  *
  * The library takes care of freeing the Tx buffers, unless CSM_DP_TX_FLAG_DONT_FREE is set.
+ * CSM_DP_TX_FLAG_DONT_CAPTURE overrides the csm_dp_cap_filter_cb configuration.
  *
  * @param handle - Handle for a csm_dp instance
  * @param ch - channel to send on (CONTROL or DATA)
@@ -510,9 +558,9 @@ void csm_dp_free_rxbuf(uint16_t handle, void *bufptr);
  * API.
  *
  * @param handle - Handle for a csm_dp instance
- * @param callback_ops - callback ops. Set to NULL to use
- *      	   default callback in library which writes
- *      	   message into file.
+ * @param cb_ops - callback ops. Set to NULL to use default
+ *      	   callback in library which writes message into
+ *      	   file.
  * @param cb_cookie - cookie for callback function. For default
  *      	    callback, it expects the pointer to
  *      	    configuration.
@@ -523,6 +571,38 @@ void csm_dp_free_rxbuf(uint16_t handle, void *bufptr);
  */
 int csm_dp_init_capture(uint16_t handle,
 	const struct csm_dp_cap_cb_ops *cb_ops,
+	void *cb_cookie,
+	unsigned int max_event);
+
+/**
+ * @brief
+ * To initialize traffic capture, with per-packet capture filtering support.
+ *
+ * Same as csm_dp_init_capture(), except cb_ops is the extended
+ * csm_dp_cap_cb_ops_v2, which may also set filter_cb. If filter_cb is set,
+ * the application will invoke once per non-SG packet (iovcnt == 1) and once per
+ * complete scatter-gather message (iovcnt == the full fragment count),
+ * inline from the TX-calling or RX-polling context, before the capture
+ * event is queued.
+ *
+ * @param handle - Handle for a csm_dp instance
+ * @param cb_ops - callback ops. Set to NULL to use the library's default
+ *      	   callbacks. Any of msg_cb/sg_cb/filter_cb may be overridden
+ *      	   independently; whichever are left NULL keep the default
+ *      	   implementation.
+ * @param cb_cookie - optional pointer to struct csm_dp_cap_defcfg, or
+ *      	    NULL for library defaults. Configures whichever of
+ *      	    msg_cb/sg_cb/filter_cb stay at their default
+ *      	    implementation. If cb_ops is non-NULL, this same pointer
+ *      	    is also what any callback cb_ops overrides receives as
+ *      	    its cookie - there is no way to supply a distinct defcfg
+ *      	    and override cookie in the same call.
+ * @param max_event - maximum number of pending capture event
+ *
+ * @return On success - 0, otherwise failed
+ */
+int csm_dp_init_capture_v2(uint16_t handle,
+	const struct csm_dp_cap_cb_ops_v2 *cb_ops,
 	void *cb_cookie,
 	unsigned int max_event);
 

@@ -38,8 +38,13 @@
 #define DP_LINK_HDR_SIZE        sizeof(struct dp_link_hdr)
 #define DP_PCAP_HDR_SIZE        sizeof(struct dp_pcap_hdr)
 
+#ifndef TASK_COMM_LEN
+/* Linux thread-name limit (incl. NUL) enforced by pthread_setname_np() */
+#define TASK_COMM_LEN 16
+#endif
+
 // default capture file path
-#define DP_PCAP_DEFAULT_DIR	"/mnt/ramfs"
+#define DP_PCAP_DEFAULT_DIR	"/tmp"
 
 #define TRUE_BUF_SIZE(memhdl) (memhdl->bufsz + memhdl->buf_overhead_sz)
 
@@ -103,10 +108,22 @@ static int __csm_dp_rtx_hook(
 	struct iovec *iov,
 	unsigned int iovcnt,
 	unsigned int event_id,
-	enum csm_dp_channel ch);
+	enum csm_dp_channel ch,
+	unsigned int flag);
 static void *__capture_thread_main(void *);
 static int __config_cap_hdl_default(uint16_t handle, struct csm_dp_cap_hdl *caphdl,
 				    const struct csm_dp_cap_defcfg *cfg);
+static int __config_cap_hdl_default_v2(uint16_t handle, struct csm_dp_cap_hdl *caphdl,
+				       const struct csm_dp_cap_defcfg *cfg);
+static bool __default_dp_cap_filter_cb(uint16_t handle, void *cookie,
+				       const struct iovec *iov, unsigned int iovcnt,
+				       bool is_dl, enum csm_dp_channel ch);
+static bool __invoke_cap_filter_cb(uint16_t handle,
+				   struct csm_dp_cap_hdl *caphdl,
+				   const struct iovec *iov,
+				   unsigned int iovcnt,
+				   bool is_dl,
+				   enum csm_dp_channel ch);
 
 /* inlines */
 static inline bool csm_dp_log_output_is_valid(int output)
@@ -972,7 +989,7 @@ static int __init_cap_hdl(uint16_t handle,
 	unsigned int event_num)
 {
 	int ret;
-	char thread_name[30] = {0x00};
+	char thread_name[TASK_COMM_LEN] = {0x00};
 	unsigned int bus = csm_dp_get_bus_index(handle);
 	unsigned int vf = csm_dp_get_vf_index(handle);
 
@@ -986,6 +1003,7 @@ static int __init_cap_hdl(uint16_t handle,
 		DP_LOG_ERR(handle, "Failed to initialize cap_event handler\n");
 		return ret;
 	}
+
 	if (cb_ops) {
 		hdl->priv_data = cookie;
 		memcpy(&hdl->ops, cb_ops, sizeof(hdl->ops));
@@ -999,7 +1017,79 @@ static int __init_cap_hdl(uint16_t handle,
 		DP_LOG_ERR(handle, "Failed to initialize semaphore\n");
 		return ret;
 	}
+	hdl->sem_initialized = true;
 	ret = pthread_create(&hdl->pid, NULL, __capture_thread_main, hdl);
+	if (ret) {
+		DP_LOG_ERR(handle, "Failed to create capture thread\n");
+		return ret;
+	}
+
+	snprintf(thread_name, sizeof(thread_name), "CAPTURE_%u_%u",
+		bus, vf);
+	pthread_setname_np(hdl->pid, thread_name);
+
+	return ret;
+}
+
+static int __init_cap_hdl_v2(uint16_t handle,
+	struct csm_dp_cap_hdl *hdl,
+	const struct csm_dp_cap_cb_ops_v2 *cb_ops,
+	void *cookie,
+	unsigned int event_num)
+{
+	int ret;
+	char thread_name[TASK_COMM_LEN] = {0x00};
+	unsigned int bus = csm_dp_get_bus_index(handle);
+	unsigned int vf = csm_dp_get_vf_index(handle);
+
+	if (bus >= CSM_DP_MAX_BUS || vf >= CSM_DP_MAX_VF)
+		return -EINVAL;
+
+	hdl->handle = handle;
+
+	ret = __init_cap_event_hdl(handle, &hdl->event_hdl, event_num);
+	if (ret) {
+		DP_LOG_ERR(handle, "Failed to initialize cap_event handler\n");
+		return ret;
+	}
+
+	/*
+	 * Install the default msg_cb/sg_cb/filter_cb triple first,
+	 * unconditionally, then override whichever the caller supplied.
+	 */
+	ret = __config_cap_hdl_default_v2(handle, hdl, cookie);
+	if (ret) {
+		DP_LOG_ERR(handle, "Failed to config default cap handling\n");
+		return ret;
+	}
+
+	/*
+	 * The same cookie flows to any overridden callback as its cookie
+	 * argument. Each dispatch site below picks hdl->priv_data when the
+	 * callback is still the default implementation, or hdl->user_cookie
+	 * when the caller overrode it - never both for the same callback.
+	 */
+	hdl->user_cookie = cb_ops ? cookie : NULL;
+
+	if (cb_ops && cb_ops->msg_cb)
+		hdl->ops_v2.msg_cb = cb_ops->msg_cb;
+	if (cb_ops && cb_ops->sg_cb)
+		hdl->ops_v2.sg_cb = cb_ops->sg_cb;
+	if (cb_ops && cb_ops->filter_cb)
+		hdl->ops_v2.filter_cb = cb_ops->filter_cb;
+
+	ret = sem_init(&hdl->sem, 0, 0);
+	if (ret) {
+		DP_LOG_ERR(handle, "Failed to initialize semaphore\n");
+		return ret;
+	}
+	hdl->sem_initialized = true;
+	ret = pthread_create(&hdl->pid, NULL, __capture_thread_main, hdl);
+	if (ret) {
+		DP_LOG_ERR(handle, "Failed to create capture thread\n");
+		return ret;
+	}
+
 	snprintf(thread_name, sizeof(thread_name), "CAPTURE_%u_%u",
 		bus, vf);
 	pthread_setname_np(hdl->pid, thread_name);
@@ -1013,7 +1103,10 @@ static void __cleanup_cap_hdl(struct csm_dp_cap_hdl *hdl)
 	__cleanup_cap_event_hdl(&hdl->event_hdl);
 	if (hdl->priv_data && hdl->free_priv)
 		free(hdl->priv_data);
-	sem_destroy(&hdl->sem);
+	if (hdl->sem_initialized) {
+		sem_destroy(&hdl->sem);
+		hdl->sem_initialized = false;
+	}
 }
 
 static inline struct csm_dp_cap_event *__ring_get_cap_event(uint16_t handle,
@@ -1754,7 +1847,7 @@ int csm_dp_send(uint16_t handle,
 		DP_LOG_DEBUG(handle, "Failed to send messages\n");
 	} else {
 		event_id = (flag & CSM_DP_TX_FLAG_SG) ? DP_CAP_EVENT_DL_SG_MSG : DP_CAP_EVENT_DL_MSGS;
-		__csm_dp_rtx_hook(handle, iov, ret, event_id, ch);
+		__csm_dp_rtx_hook(handle, iov, ret, event_id, ch, flag);
 	}
 
 	if (!(flag & CSM_DP_TX_FLAG_DONT_FREE))
@@ -1844,7 +1937,8 @@ static int __csm_dp_recv(
 			if (p->next_buf_index == CSM_DP_INVALID_BUF_INDEX) {
 				unsigned int event_id = (packet_iovcnt > 1) ? DP_CAP_EVENT_UL_SG_MSG : DP_CAP_EVENT_UL_MSGS;
 
-				__csm_dp_rtx_hook(handle, &iov[packet_start], packet_iovcnt, event_id, CSM_DP_CH_CONTROL);
+				__csm_dp_rtx_hook(handle, &iov[packet_start], packet_iovcnt,
+					event_id, CSM_DP_CH_CONTROL, 0);
 				packet_start = n;
 				packet_iovcnt = 0;
 				break;
@@ -1986,7 +2080,8 @@ int csm_dp_rx_poll(uint16_t handle, struct iovec *iov, unsigned int iovcnt)
 
 		if (iov[i].iov_len > 0) {
 			event_id = (packet_iovcnt > 1) ? DP_CAP_EVENT_UL_SG_MSG : DP_CAP_EVENT_UL_MSGS;
-			__csm_dp_rtx_hook(handle, &iov[packet_start], packet_iovcnt, event_id, CSM_DP_CH_DATA);
+			__csm_dp_rtx_hook(handle, &iov[packet_start], packet_iovcnt,
+				event_id, CSM_DP_CH_DATA, 0);
 			packet_start = i + 1;
 			packet_iovcnt = 0;
 		}
@@ -2064,9 +2159,9 @@ static void csm_dp_hold_buf(uint16_t handle, void *bufptr)
  * API.
  *
  * @param handle - Handle for a csm_dp instance
- * @param callback_ops - callback function. Set to NULL to use
- *      	   default callback in library which writes
- *      	   message into file.
+ * @param cb_ops - callback ops. Set to NULL to use default
+ *      	   callback in library which writes message into
+ *      	   file.
  * @param cb_cookie - cookie for callback function. For default
  *      	    callback, it expects the pointer to
  *      	    configuration.
@@ -2078,7 +2173,7 @@ static void csm_dp_hold_buf(uint16_t handle, void *bufptr)
  */
 int csm_dp_init_capture(
 	uint16_t handle,
-	const struct csm_dp_cap_cb_ops *callback_ops,
+	const struct csm_dp_cap_cb_ops *cb_ops,
 	void *cb_cookie,
 	unsigned int max_event)
 {
@@ -2114,7 +2209,86 @@ int csm_dp_init_capture(
 		return -ENOMEM;
 	}
 
-	ret = __init_cap_hdl(handle, caphdl, callback_ops, cb_cookie, max_event);
+	ret = __init_cap_hdl(handle, caphdl, cb_ops, cb_cookie, max_event);
+	if (ret) {
+		DP_LOG_ERR(handle, "Failed to intialize capture handler\n");
+		pthread_mutex_unlock(&__libData[bus][vf].mutex);
+		__cleanup_cap_hdl(caphdl);
+		return ret;
+
+	}
+
+	__libData[bus][vf].caphdl = caphdl;
+	pthread_mutex_unlock(&__libData[bus][vf].mutex);
+	return 0;
+}
+
+/**
+ * @brief
+ * To initialize traffic capture, with per-packet capture filtering support.
+ *
+ * Same as csm_dp_init_capture(), except cb_ops is the extended
+ * csm_dp_cap_cb_ops_v2, which may also set filter_cb. If filter_cb is set,
+ * it is invoked once per non-SG packet and once per complete scatter-gather
+ * message inline from the TX-calling or RX-polling context, before the
+ * capture event is queued.
+ *
+ * @param handle - Handle for a csm_dp instance
+ * @param cb_ops - callback ops. Set to NULL to use the library's default
+ *      	   callbacks. Any of msg_cb/sg_cb/filter_cb may be overridden
+ *      	   independently; whichever are left NULL keep the default
+ *      	   implementation.
+ * @param cb_cookie - optional pointer to struct csm_dp_cap_defcfg, or
+ *      	    NULL for library defaults. Configures whichever of
+ *      	    msg_cb/sg_cb/filter_cb stay at their default
+ *      	    implementation. If cb_ops is non-NULL, this same pointer
+ *      	    is also what any callback cb_ops overrides receives as
+ *      	    its cookie - there is no way to supply a distinct defcfg
+ *      	    and override cookie in the same call.
+ * @param max_event - maximum number of pending capture event
+ *              (must be less than or equal to CSM_DP_CAPTURE_MAX_EVENT)
+ *
+ * @return On success - 0, otherwise failed
+ */
+int csm_dp_init_capture_v2(
+	uint16_t handle,
+	const struct csm_dp_cap_cb_ops_v2 *cb_ops,
+	void *cb_cookie,
+	unsigned int max_event)
+{
+	unsigned int bus = csm_dp_get_bus_index(handle);
+	unsigned int vf = csm_dp_get_vf_index(handle);
+	struct csm_dp_cap_hdl *caphdl;
+	int ret;
+
+	if (bus >= CSM_DP_MAX_BUS || vf >= CSM_DP_MAX_VF)
+		return -EINVAL;
+
+	if (!csm_dp_is_inited(handle)) {
+		DP_LOG_ERR(handle, "Library is not intialized!\n");
+		return -EPERM;
+	}
+
+	if (!(csm_dp_capture_max_event_is_valid(max_event))) {
+		DP_LOG_ERR(handle, "Input parameter: max_event is not valid!\n");
+		return -EINVAL;
+	}
+
+	pthread_mutex_lock(&__libData[bus][vf].mutex);
+	if (__libData[bus][vf].caphdl) {
+		DP_LOG_ERR(handle, "Capture thread already started!\n");
+		pthread_mutex_unlock(&__libData[bus][vf].mutex);
+		return 0;
+	}
+
+	caphdl = calloc(1, sizeof(*caphdl));
+	if (!caphdl) {
+		DP_LOG_ERR(handle, "Failed to allocate memory!\n");
+		pthread_mutex_unlock(&__libData[bus][vf].mutex);
+		return -ENOMEM;
+	}
+
+	ret = __init_cap_hdl_v2(handle, caphdl, cb_ops, cb_cookie, max_event);
 	if (ret) {
 		DP_LOG_ERR(handle, "Failed to intialize capture handler\n");
 		pthread_mutex_unlock(&__libData[bus][vf].mutex);
@@ -2301,20 +2475,60 @@ int csm_dp_set_loglevel(uint16_t handle, int loglevel)
 	return 0;
 }
 
+static bool __invoke_cap_filter_cb(
+	uint16_t handle,
+	struct csm_dp_cap_hdl *caphdl,
+	const struct iovec *iov,
+	unsigned int iovcnt,
+	bool is_dl,
+	enum csm_dp_channel ch)
+{
+	unsigned int bus = csm_dp_get_bus_index(handle);
+	unsigned int vf = csm_dp_get_vf_index(handle);
+	struct timespec filter_start, filter_end;
+	long filter_ns;
+	bool verdict;
+	void *cookie = (caphdl->ops_v2.filter_cb == __default_dp_cap_filter_cb)
+			? caphdl->priv_data : caphdl->user_cookie;
+
+	/* Only pay the clock_gettime() cost when the handle is at LOG_DEBUG. */
+	bool measure_latency = caphdl->ops_v2.filter_cb &&
+		(__libData[bus][vf].logcfg.level >= LOG_DEBUG);
+
+	if (measure_latency)
+		clock_gettime(CLOCK_MONOTONIC, &filter_start);
+
+	verdict = caphdl->ops_v2.filter_cb(handle, cookie, iov, iovcnt,
+		is_dl, ch);
+
+	if (measure_latency) {
+		clock_gettime(CLOCK_MONOTONIC, &filter_end);
+
+		filter_ns = (filter_end.tv_sec - filter_start.tv_sec) * 1000000000L +
+			(filter_end.tv_nsec - filter_start.tv_nsec);
+		DP_LOG_DEBUG(handle, "filter_cb latency: %ld ns\n", filter_ns);
+	}
+
+	return verdict;
+}
+
 /* Hook to RX/TX API */
 static int __csm_dp_rtx_hook(
 	uint16_t handle,
 	struct iovec *iov,
 	unsigned int iovcnt,
 	unsigned int event_id,
-	enum csm_dp_channel ch)
+	enum csm_dp_channel ch,
+	unsigned int flag)
 {
 	unsigned int bus = csm_dp_get_bus_index(handle);
 	unsigned int vf = csm_dp_get_vf_index(handle);
 	struct csm_dp_cap_event *event = NULL;
 	unsigned int n, sg_len = 0;
 	unsigned int ul_buf_size = 0;
+	unsigned int accepted = 0;
 	struct csm_dp_mempool_hdl *hdl = NULL;
+	bool is_dl, is_sg;
 
 	if (bus >= CSM_DP_MAX_BUS || vf >= CSM_DP_MAX_VF)
 		return -EINVAL;
@@ -2325,6 +2539,15 @@ static int __csm_dp_rtx_hook(
 		return 0;
 
 	if (!caphdl->enable[ch]) {
+		return 0;
+	}
+
+	/*
+	 * CSM_DP_TX_FLAG_DONT_CAPTURE unconditionally supersedes the
+	 * csm_dp_cap_filter_cb configuration for this packet; filter_cb is
+	 * never consulted when this flag is set.
+	 */
+	if (flag & CSM_DP_TX_FLAG_DONT_CAPTURE) {
 		return 0;
 	}
 
@@ -2347,27 +2570,85 @@ static int __csm_dp_rtx_hook(
 	if (!event)
 		return -EBUSY;
 
+	/*
+	 * Default case: no filter_cb registered, capture every packet.
+	 */
+	if (!caphdl->ops_v2.filter_cb) {
+		event->id = event_id;
+		event->channel = ch;
+		event->msgs.iovec_cnt = iovcnt;
+		clock_gettime(CLOCK_REALTIME, &event->msgs.timestamp);
+		for (n = 0; n < iovcnt; n++) {
+			event->msgs.iovec[n].iov_base = iov[n].iov_base;
+			event->msgs.iovec[n].iov_len = iov[n].iov_len;
+
+			if (event_id == DP_CAP_EVENT_UL_SG_MSG) {
+				if (iov[n].iov_len == 0) {
+					sg_len += ul_buf_size;
+					event->msgs.iovec[n].iov_len = ul_buf_size;
+				} else {
+					if (event->msgs.iovec[n].iov_len > sg_len)
+						event->msgs.iovec[n].iov_len -= sg_len;
+					sg_len = 0;
+				}
+			}
+
+			csm_dp_hold_buf(handle, iov[n].iov_base);
+		}
+		__ring_put_cap_event(handle, &caphdl->event_hdl.event_ring, event);
+
+		if (caphdl->state == DP_CAP_STATE_WAIT)
+			sem_post(&caphdl->sem);
+		return 0;
+	}
+
+	is_dl = event_id == DP_CAP_EVENT_DL_MSGS ||
+		event_id == DP_CAP_EVENT_DL_SG_MSG;
+	is_sg = event_id == DP_CAP_EVENT_DL_SG_MSG ||
+		event_id == DP_CAP_EVENT_UL_SG_MSG;
+
 	event->id = event_id;
 	event->channel = ch;
-	event->msgs.iovec_cnt = iovcnt;
 	clock_gettime(CLOCK_REALTIME, &event->msgs.timestamp);
+
 	for (n = 0; n < iovcnt; n++) {
-		event->msgs.iovec[n].iov_base = iov[n].iov_base;
-		event->msgs.iovec[n].iov_len = iov[n].iov_len;
+		size_t iov_len = iov[n].iov_len;
 
 		if (event_id == DP_CAP_EVENT_UL_SG_MSG) {
-			if (iov[n].iov_len == 0) {
+			if (iov_len == 0) {
 				sg_len += ul_buf_size;
-				event->msgs.iovec[n].iov_len = ul_buf_size;
+				iov_len = ul_buf_size;
 			} else {
-				if (event->msgs.iovec[n].iov_len > sg_len)
-					event->msgs.iovec[n].iov_len -= sg_len;
+				if (iov_len > sg_len)
+					iov_len -= sg_len;
 				sg_len = 0;
 			}
 		}
 
-		csm_dp_hold_buf(handle, iov[n].iov_base);
+		if (caphdl->ops_v2.filter_cb && !is_sg &&
+			!__invoke_cap_filter_cb(handle, caphdl, &iov[n], 1, is_dl, ch))
+			continue;
+
+		event->msgs.iovec[accepted].iov_base = iov[n].iov_base;
+		event->msgs.iovec[accepted].iov_len = iov_len;
+		accepted++;
 	}
+
+	event->msgs.iovec_cnt = accepted;
+
+	if (is_sg && caphdl->ops_v2.filter_cb &&
+		!__invoke_cap_filter_cb(handle, caphdl,
+			event->msgs.iovec, event->msgs.iovec_cnt, is_dl, ch))
+		event->msgs.iovec_cnt = 0; /* SG group rejected: treat as empty */
+
+	if (event->msgs.iovec_cnt == 0) {
+		__ring_put_cap_event(handle, &caphdl->event_hdl.free_ring, event);
+		return 0;
+	}
+
+	for (n = 0; n < accepted; n++)
+		csm_dp_hold_buf(handle, event->msgs.iovec[n].iov_base);
+
 	__ring_put_cap_event(handle, &caphdl->event_hdl.event_ring, event);
 
 	if (caphdl->state == DP_CAP_STATE_WAIT)
@@ -2540,9 +2821,26 @@ static int __default_dp_cap_sg_msg_cb(
 	return 0;
 }
 
+static bool __default_dp_cap_filter_cb(
+	__attribute__((unused)) uint16_t handle,
+	__attribute__((unused)) void *cookie,
+	__attribute__((unused)) const struct iovec *iov,
+	__attribute__((unused)) unsigned int iovcnt,
+	__attribute__((unused)) bool is_dl,
+	__attribute__((unused)) enum csm_dp_channel ch)
+{
+	return true;
+}
+
 static const struct csm_dp_cap_cb_ops __default_dp_cap_cb_ops = {
 	.msg_cb = __default_dp_cap_msg_cb,
 	.sg_cb =  __default_dp_cap_sg_msg_cb,
+};
+
+static const struct csm_dp_cap_cb_ops_v2 __default_dp_cap_cb_ops_v2 = {
+	.msg_cb = __default_dp_cap_msg_cb,
+	.sg_cb =  __default_dp_cap_sg_msg_cb,
+	.filter_cb = __default_dp_cap_filter_cb,
 };
 
 /* Setup capture handler as default */
@@ -2563,6 +2861,29 @@ static int __config_cap_hdl_default(uint16_t handle,
 	}
 	memcpy(&cb_data->cfg, conf, sizeof(cb_data->cfg));
 	memcpy(&caphdl->ops, &__default_dp_cap_cb_ops, sizeof(caphdl->ops));
+	caphdl->priv_data = cb_data;
+	caphdl->free_priv = true;
+	return 0;
+}
+
+/* Setup capture handler as default, v2 (msg_cb/sg_cb/filter_cb) */
+static int __config_cap_hdl_default_v2(uint16_t handle,
+				       struct csm_dp_cap_hdl *caphdl,
+				       const struct csm_dp_cap_defcfg *cfg)
+{
+	const struct csm_dp_cap_defcfg *conf = (cfg) ? cfg : &__default_cap_cfg;
+	struct dp_cap_default_cbdata *cb_data;
+
+	if (!csm_dp_cap_defcfg_is_valid(conf))
+		return -EINVAL;
+
+	cb_data = calloc(1, sizeof(*cb_data));
+	if (!cb_data) {
+		DP_LOG_ERR(handle, "Failed to allocate memory for cb data\n");
+		return -ENOMEM;
+	}
+	memcpy(&cb_data->cfg, conf, sizeof(cb_data->cfg));
+	memcpy(&caphdl->ops_v2, &__default_dp_cap_cb_ops_v2, sizeof(caphdl->ops_v2));
 	caphdl->priv_data = cb_data;
 	caphdl->free_priv = true;
 	return 0;
@@ -2645,6 +2966,89 @@ static int __proc_cap_event(
 	return ret;
 }
 
+static int __proc_cap_event_v2(
+	uint16_t handle,
+	struct csm_dp_cap_hdl *hdl,
+	struct csm_dp_cap_event *event)
+{
+	size_t len;
+	int ret = 0;
+	unsigned int i;
+
+	switch (event->id) {
+	case DP_CAP_EVENT_DL_MSGS:
+	case DP_CAP_EVENT_UL_MSGS:
+		if (hdl->ops_v2.msg_cb) {
+			void *cookie = (hdl->ops_v2.msg_cb == __default_dp_cap_msg_cb)
+					? hdl->priv_data : hdl->user_cookie;
+
+			for (i = 0; i < event->msgs.iovec_cnt; i++) {
+				if (!event->msgs.iovec[i].iov_base ||
+				    !event->msgs.iovec[i].iov_len) {
+					DP_LOG_ERR(handle, "Invalid message iovec!\n");
+					continue;
+				}
+
+				ret = hdl->ops_v2.msg_cb(handle,
+					cookie,
+					&event->msgs.timestamp,
+					event->msgs.iovec[i].iov_base,
+					event->msgs.iovec[i].iov_len,
+					event->id == DP_CAP_EVENT_DL_MSGS,
+					event->channel);
+				if (ret < 0)
+					break;
+			}
+		}
+		for (i = 0; i < event->msgs.iovec_cnt; i++) {
+			if (event->id == DP_CAP_EVENT_DL_MSGS)
+				csm_dp_free_txbuf(handle, event->msgs.iovec[i].iov_base);
+			else
+				csm_dp_free_rxbuf(handle, event->msgs.iovec[i].iov_base);
+		}
+		break;
+	case DP_CAP_EVENT_DL_SG_MSG:
+	case DP_CAP_EVENT_UL_SG_MSG:
+		if (hdl->ops_v2.sg_cb) {
+			void *cookie = (hdl->ops_v2.sg_cb == __default_dp_cap_sg_msg_cb)
+					? hdl->priv_data : hdl->user_cookie;
+
+			for (i = 0, len = 0; i < event->msgs.iovec_cnt; i++) {
+				if (!event->msgs.iovec[i].iov_base ||
+				    !event->msgs.iovec[i].iov_len) {
+					DP_LOG_ERR(handle, "Invalid scatter-gather list!\n");
+					len = 0;
+					break;
+				}
+				len += event->msgs.iovec[i].iov_len;
+			}
+			if (len)
+				ret = hdl->ops_v2.sg_cb(handle,
+					cookie,
+					event->msgs.iovec,
+					event->msgs.iovec_cnt,
+					&event->msgs.timestamp,
+					event->id == DP_CAP_EVENT_DL_SG_MSG,
+					event->channel,
+					len);
+		}
+		for (i = 0; i < event->msgs.iovec_cnt; i++) {
+			if (event->id == DP_CAP_EVENT_DL_SG_MSG)
+				csm_dp_free_txbuf(handle, event->msgs.iovec[i].iov_base);
+			else
+				csm_dp_free_rxbuf(handle, event->msgs.iovec[i].iov_base);
+		}
+		break;
+	case DP_CAP_EVENT_STOP:
+		hdl->state = DP_CAP_STATE_TERM;
+		break;
+	default:
+		DP_LOG_ERR(handle, "Unknown event\n");
+		break;
+	}
+	return ret;
+}
+
 static void *__capture_thread_main(void *arg)
 {
 	struct csm_dp_cap_hdl *caphdl = arg;
@@ -2658,7 +3062,10 @@ static void *__capture_thread_main(void *arg)
 	caphdl->state = DP_CAP_STATE_RUN;
 	while (!done) {
 		while ((event = __ring_get_cap_event(handle, &event_hdl->event_ring))) {
-			ret = __proc_cap_event(handle, caphdl, event);
+			if (caphdl->ops_v2.filter_cb)
+				ret = __proc_cap_event_v2(handle, caphdl, event);
+			else
+				ret = __proc_cap_event(handle, caphdl, event);
 			if (ret < 0 || caphdl->state == DP_CAP_STATE_TERM) {
 				done = true;
 				break;

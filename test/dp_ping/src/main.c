@@ -184,6 +184,24 @@ struct csm_dp_cap_defcfg capcfg = {
 	.file_no_fflush = 1,
 };
 
+/*
+ * dp_ping is a loopback test; capturing only RX packets by default is
+ * sufficient to validate both TX and RX directions.
+ */
+static bool __dp_ping_capture_filter(__attribute__((unused)) uint16_t handle,
+		__attribute__((unused)) void *cookie,
+		__attribute__((unused)) const struct iovec *iov,
+		__attribute__((unused)) unsigned int iovcnt, bool is_dl,
+		__attribute__((unused)) enum csm_dp_channel ch)
+{
+	if (is_dl) {
+		return false;
+	}
+
+	/* RX/uplink packet: select it for capture. */
+	return true;
+}
+
 
 static pthread_t result_tid;
 
@@ -750,6 +768,11 @@ static void __ping_result_fifo_cleanup(struct ping_result_fifo *fifo)
 static int __csm_init(uint16_t handle, enum csm_dp_channel mode)
 {
 	int ret, fd;
+	struct csm_dp_cap_cb_ops_v2 capture_ops_v2 = {
+		.msg_cb = NULL,
+		.sg_cb = NULL,
+		.filter_cb = __dp_ping_capture_filter,
+	};
 	unsigned int buf_size = cmdline_option.mem_pool_buf_size;
 	unsigned int buf_cnt = cmdline_option.mem_pool_buf_count;
 	unsigned int seg_size = cmdline_option.tx_length;
@@ -829,10 +852,18 @@ static int __csm_init(uint16_t handle, enum csm_dp_channel mode)
 	if (cmdline_option.tx_capture) {
 		strlcpy(capcfg.file_name, "/tmp/dp_ping.pcap", sizeof(capcfg.file_name));
 		snprintf(capcfg.file_name + strlen(capcfg.file_name), sizeof(capcfg.file_name)-strlen(capcfg.file_name), "_BUS%d_VF%d", bus, vf);
-		if (csm_dp_init_capture(handle, NULL, &capcfg,
-					DEFAULT_CAPTURE_EVENT_NUM)) {
-			printf("csm_dp_init_capture failed\n");
-			return -EIO;
+		if (capture_ops_v2.filter_cb) {
+			if (csm_dp_init_capture_v2(handle, &capture_ops_v2, &capcfg,
+						DEFAULT_CAPTURE_EVENT_NUM)) {
+				printf("csm_dp_init_capture_v2 failed\n");
+				return -EIO;
+			}
+		} else {
+			if (csm_dp_init_capture(handle, NULL, &capcfg,
+						DEFAULT_CAPTURE_EVENT_NUM)) {
+				printf("csm_dp_init_capture failed\n");
+				return -EIO;
+			}
 		}
 		printf("Packet capture enabled, file name %s\n", capcfg.file_name);
 	}
@@ -1459,6 +1490,8 @@ static void *__tx_main(void *arg)
 			flags |= CSM_DP_TX_FLAG_SG;
 		if (cmdline_option.tx_mirror)
 			flags |= CSM_DP_TX_FLAG_MIRROR;
+		/* Uncomment to bypass TX filtering and capture. */
+		/* flags |= CSM_DP_TX_FLAG_DONT_CAPTURE; */
 
 		if (cmdline_option.tx_sg)
 			ret = csm_dp_send(dp_handle, ch, iov, CSM_DP_MAX_SG_IOV_SIZE, flags);

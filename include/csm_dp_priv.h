@@ -186,10 +186,17 @@ struct csm_dp_cap_event_hdl {
  *  @param pid - pthread id of traffic capture thread
  *  @param handle - Handle for a csm_dp instance
  *  @param event_hdl - event handler
- *  @param priv_data - private data to store user-provided
- *      	     cookie
- *  @param ops - callback ops provided by user
+ *  @param priv_data - internal default-callback context
+ *      	     (dp_cap_default_cbdata)
+ *  @param user_cookie - caller's cookie, used by whichever callback
+ *      	     is NOT the library's default implementation
+ *  @param ops - v1 callback ops provided by user
+ *  @param ops_v2 - v2 callback ops provided by user, with filter_cb
+ *  @param free_priv - whether priv_data must be freed on cleanup
  *  @param sem - semaphore
+ *  @param sem_initialized - whether sem was successfully sem_init()'d
+ *  @param enable - per-channel capture enable, indexed by enum
+ *      	    csm_dp_channel (CSM_DP_CH_CONTROL, CSM_DP_CH_DATA)
  *  @param state - running state of capture thread
  */
 struct csm_dp_cap_hdl {
@@ -197,10 +204,13 @@ struct csm_dp_cap_hdl {
 	uint16_t handle;
 	struct csm_dp_cap_event_hdl event_hdl;
 	void *priv_data;
+	void *user_cookie;
 	struct csm_dp_cap_cb_ops ops;
+	struct csm_dp_cap_cb_ops_v2 ops_v2;
 	bool free_priv;
 	sem_t sem;
-	bool enable[2];	/* CONTROL & DATA */
+	bool sem_initialized;
+	bool enable[CSM_DP_CH_DATA + 1];
 	volatile enum csm_dp_cap_state state;
 };
 
