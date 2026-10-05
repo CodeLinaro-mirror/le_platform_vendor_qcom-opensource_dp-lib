@@ -124,7 +124,6 @@ struct packet_stats {
 	uint64_t _max_latency;
 	uint64_t _min_latency;
 	uint32_t print_time;
-	bool first_result;
 	unsigned int __ping_sequence;
 	unsigned int __ping_count;
 	unsigned int mem_pool_buf_size;
@@ -199,6 +198,39 @@ static bool app_initialized_data;
 static bool app_initialized_control;
 static pthread_mutex_t alloc_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+static pthread_mutex_t th_start_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t th_start_cond = PTHREAD_COND_INITIALIZER;
+static bool th_ready;
+static bool th_all_abort;
+
+static void unlock_mutex(void *arg)
+{
+	pthread_mutex_unlock((pthread_mutex_t *)arg);
+}
+
+static bool __wait_th_ready(void)
+{
+	bool ready = false;
+
+	pthread_mutex_lock(&th_start_mutex);
+	pthread_cleanup_push(unlock_mutex, &th_start_mutex);
+	while (!th_ready)
+		pthread_cond_wait(&th_start_cond, &th_start_mutex);
+	ready = !th_all_abort;
+	pthread_cleanup_pop(1); /* Execute the unlock on normal completion */
+
+	return ready;
+}
+
+static void __notify_th_ready(bool run_or_abort)
+{
+	pthread_mutex_lock(&th_start_mutex);
+	th_all_abort = !run_or_abort;
+	th_ready = true;
+	pthread_cond_broadcast(&th_start_cond);
+	pthread_mutex_unlock(&th_start_mutex);
+}
+
 static void cleanup_at_exit(void)
 {
 	/* Use atomic flag to prevent double-free in multi-threaded exit */
@@ -214,6 +246,8 @@ static void cleanup_at_exit(void)
 			dp_app_data = NULL;
 		}
 		pthread_mutex_destroy(&alloc_mutex);
+		pthread_cond_destroy(&th_start_cond);
+		pthread_mutex_destroy(&th_start_mutex);
 	}
 }
 
@@ -649,6 +683,7 @@ static void _ping_print_report(struct csm_dp_app_data *dp_data)
 		dp_data->stats.last_driver_stats_tx_acked = driver_stats.tx_acked;
 	}
 
+	clock_gettime(CLOCK_MONOTONIC, &dp_data->stats.report_end_ts);
 	calc_ts_diff(&dp_data->stats.report_start_ts, &dp_data->stats.report_end_ts, &ts_diff);
 	diff_us = ts_diff.tv_sec * 1000000 + ts_diff.tv_nsec / 1000;
 
@@ -797,7 +832,6 @@ static int __csm_init(uint16_t handle, enum csm_dp_channel mode)
 		if (csm_dp_init_capture(handle, NULL, &capcfg,
 					DEFAULT_CAPTURE_EVENT_NUM)) {
 			printf("csm_dp_init_capture failed\n");
-			close(fd);
 			return -EIO;
 		}
 		printf("Packet capture enabled, file name %s\n", capcfg.file_name);
@@ -806,14 +840,12 @@ static int __csm_init(uint16_t handle, enum csm_dp_channel mode)
 	ret = csm_dp_init_mem(handle, dl_mode, buf_size, buf_cnt);
 	if (ret) {
 		printf("csm_dp_init_mem failed\n");
-		close(fd);
 		return -1;
 	}
 
 	ret = csm_dp_init_rx(handle);
 	if (ret) {
 		printf("csm_dp_init_rx failed\n");
-		close(fd);
 		return -1;
 	}
 
@@ -821,13 +853,6 @@ static int __csm_init(uint16_t handle, enum csm_dp_channel mode)
 	csm_dp_enable_capture(handle, CSM_DP_CH_DATA);
 
 	return fd;
-}
-
-static void __csm_cleanup(uint16_t handle)
-{
-	if (cmdline_option.tx_capture)
-		csm_dp_cleanup_capture(handle);
-	csm_dp_cleanup();
 }
 
 static void __csm_rx_drain(uint16_t handle, enum csm_dp_channel mode)
@@ -865,12 +890,6 @@ static void __result_proc(struct csm_dp_app_data *dp_data)
 	struct ping_result result;
 
 	while (!__ping_result_get(&dp_data->__result_fifo, &result)) {
-		if (dp_data->stats.first_result) {
-			clock_gettime(CLOCK_MONOTONIC, &dp_data->stats.report_start_ts);
-			dp_data->stats.first_result = false;
-		}
-		clock_gettime(CLOCK_MONOTONIC, &dp_data->stats.report_end_ts);
-
 		if (result.ts.tv_sec) {
 			if (cmdline_option.verbose)
 				printf("%u bytes ping: seq=%u time=%lus.%luus\n",
@@ -907,7 +926,7 @@ static void __result_proc(struct csm_dp_app_data *dp_data)
 	if (dp_data->stats.print_time >= cmdline_option.report_period * 1000) {
 		_ping_print_report(dp_data);
 		dp_data->stats.print_time = 0;
-		dp_data->stats.first_result = true;
+		clock_gettime(CLOCK_MONOTONIC, &dp_data->stats.report_start_ts);
 	}
 }
 
@@ -1118,9 +1137,10 @@ static void *__rx_main(void *arg)
 		return NULL;
 
 	if (cmdline_option.rx_affinity) {
-		ret = thread_set_affinity(pthread_self(), cmdline_option.rx_affinity++);
+		unsigned int affinity = __sync_fetch_and_add(&cmdline_option.rx_affinity, 1);
+		ret = thread_set_affinity(pthread_self(), affinity);
 		if (ret) {
-			printf("Set RX Thread affinity 0x%x failed\n", cmdline_option.rx_affinity - 1);
+			printf("Set RX Thread affinity 0x%x failed\n", affinity);
 			return NULL;
 		}
 		printf("RX_CONTROL_%u_%u Thread assigned to CPU %d affinity\n",
@@ -1140,6 +1160,9 @@ static void *__rx_main(void *arg)
 		cmdline_option.rx_timeout = cmdline_option.tx_intval_us + RX_TIMEOUT_GUARD;
 		printf("rx_timeout adjusted to %dus\n", cmdline_option.rx_timeout);
 	}
+
+	if (!__wait_th_ready())
+		return NULL;
 
 	while (! dp_data->__done) {
 		struct timeval tmval;
@@ -1192,9 +1215,10 @@ static void *__rx_poll_main(void *arg)
 		return NULL;
 
 	if (cmdline_option.rx_affinity) {
-		ret = thread_set_affinity(pthread_self(), cmdline_option.rx_affinity++);
+		unsigned int affinity = __sync_fetch_and_add(&cmdline_option.rx_affinity, 1);
+		ret = thread_set_affinity(pthread_self(), affinity);
 		if (ret) {
-			printf("Set RX Thread affinity 0x%x failed\n", cmdline_option.rx_affinity - 1);
+			printf("Set RX Thread affinity 0x%x failed\n", affinity);
 			return NULL;
 		}
 		printf("RX_DATA_%u_%u Thread assigned to CPU %d affinity\n",
@@ -1209,6 +1233,9 @@ static void *__rx_poll_main(void *arg)
 		printf("RX_DATA_%u_%u Thread assigned to CPU %d affinity\n",
 			bus, vf, thread_get_affinity(pthread_self()));
 	}
+
+	if (!__wait_th_ready())
+		return NULL;
 
 	while (! dp_data->__done) {
 		ret = csm_dp_rx_poll(dp_handle, iov, CSM_DP_MAX_IOV_SIZE);
@@ -1371,9 +1398,10 @@ static void *__tx_main(void *arg)
 		return NULL;
 
 	if (cmdline_option.tx_affinity) {
-		ret = thread_set_affinity(pthread_self(), cmdline_option.tx_affinity++);
+		unsigned int affinity = __sync_fetch_and_add(&cmdline_option.tx_affinity, 1);
+		ret = thread_set_affinity(pthread_self(), affinity);
 		if (ret) {
-			printf("Set TX Thread affinity 0x%x failed\n", cmdline_option.tx_affinity - 1);
+			printf("Set TX Thread affinity 0x%x failed\n", affinity);
 			return NULL;
 		}
 		printf("TX_%s_%u_%u Thread assigned to CPU %d affinity\n",
@@ -1398,6 +1426,9 @@ static void *__tx_main(void *arg)
 		printf("warning: csm_dp_get_stats failed %d\n", ret);
 	else
 		dp_data->stats.last_driver_stats_tx_acked = driver_stats.tx_acked;
+
+	if (!__wait_th_ready())
+		return NULL;
 
 	while (1) {
 		struct iovec iov[CSM_DP_MAX_IOV_SIZE];
@@ -1604,7 +1635,6 @@ static int create_dp_ping_instance(uint16_t handle, enum csm_dp_channel mode)
 
 	dp_data[bus][vf].fd = fd;
 	dp_data[bus][vf].mode = mode;
-	dp_data[bus][vf].stats.first_result = true;
 	dp_data[bus][vf].stats._max_latency = 0;
 	dp_data[bus][vf].stats._min_latency = UINT64_MAX;
 
@@ -1622,7 +1652,6 @@ static int create_dp_ping_instance(uint16_t handle, enum csm_dp_channel mode)
 
 	if (__ping_result_fifo_init(&dp_data[bus][vf].__result_fifo,
 			cmdline_option.result_fifo_depth)) {
-		close(fd);
 		dp_data[bus][vf].fd = -1;
 		return -1;
 	}
@@ -1630,8 +1659,6 @@ static int create_dp_ping_instance(uint16_t handle, enum csm_dp_channel mode)
 	if (__rx_init(&dp_data[bus][vf], mode)) {
 		printf("rx_init failed\n");
 		__ping_result_fifo_cleanup(&dp_data[bus][vf].__result_fifo);
-		__csm_cleanup(handle);
-		close(fd);
 		dp_data[bus][vf].fd = -1;
 		return -1;
 	}
@@ -1641,8 +1668,6 @@ static int create_dp_ping_instance(uint16_t handle, enum csm_dp_channel mode)
 		pthread_cancel(dp_data[bus][vf].tid[RX_THREAD]);
 		pthread_join(dp_data[bus][vf].tid[RX_THREAD], NULL);
 		__ping_result_fifo_cleanup(&dp_data[bus][vf].__result_fifo);
-		__csm_cleanup(handle);
-		close(fd);
 		dp_data[bus][vf].fd = -1;
 		return -1;
 	}
@@ -1651,7 +1676,7 @@ static int create_dp_ping_instance(uint16_t handle, enum csm_dp_channel mode)
 
 int main(int argc, char *argv[])
 {
-	int ret;
+	int ret = 0;
 	unsigned int i;
 	unsigned int bus, vf;
 	uint16_t handle;
@@ -1675,7 +1700,8 @@ int main(int argc, char *argv[])
 			ret = create_dp_ping_instance(handle, CSM_DP_CH_CONTROL);
 			if (ret < 0) {
 				printf("dp_ping_instance creation failed ret: %d\n", ret);
-				return ret;
+				__notify_th_ready(false);
+				goto cleanup_instance;
 			}
 			printf("\n\n");
 		}
@@ -1684,18 +1710,38 @@ int main(int argc, char *argv[])
 			ret = create_dp_ping_instance(handle, CSM_DP_CH_DATA);
 			if (ret < 0) {
 				printf("dp_ping_instance creation failed ret: %d\n", ret);
-				return ret;
+				__notify_th_ready(false);
+				goto cleanup_instance;
 			}
 			printf("\n\n");
 		}
 	}
 
-	if (__result_init()) {
-		printf("result_init failed\n");
-		return -1;
+	for (i = 0; i < cmdline_option.num_vf; i++) {
+		if (cmdline_option.num_vf > 1)
+			vf = i;
+
+		handle = CREATE_HANDLE(bus, vf);
+
+		if (cmdline_option.poll_mode == CSM_DP_CH_CONTROL || cmdline_option.run_both)
+			clock_gettime(CLOCK_MONOTONIC, &dp_app_control[bus][vf].stats.report_start_ts);
+
+		if (cmdline_option.poll_mode == CSM_DP_CH_DATA || cmdline_option.run_both)
+			clock_gettime(CLOCK_MONOTONIC, &dp_app_data[bus][vf].stats.report_start_ts);
 	}
 
+	ret = __result_init();
+	if (ret) {
+		printf("result_init failed\n");
+		__notify_th_ready(false);
+		goto cleanup_instance;
+	}
+
+	__notify_th_ready(true);
+
 	pthread_join(result_tid, &res);
+
+cleanup_instance:
 	for (i = 0; i < cmdline_option.num_vf; i++) {
 		if (cmdline_option.num_vf > 1)
 			vf = i;
@@ -1704,20 +1750,25 @@ int main(int argc, char *argv[])
 
 		if (cmdline_option.poll_mode == CSM_DP_CH_CONTROL || cmdline_option.run_both) {
 			struct csm_dp_app_data (*dp_data)[CSM_DP_MAX_VF] = dp_app_control;
-			pthread_join(dp_data[bus][vf].tid[RX_THREAD], &res);
-			pthread_join(dp_data[bus][vf].tid[TX_THREAD], &res);
-			__ping_result_fifo_cleanup(&dp_data[bus][vf].__result_fifo);
-			__csm_cleanup(handle);
+			if (dp_data && dp_data[bus][vf].fd >= 0) {
+				pthread_join(dp_data[bus][vf].tid[RX_THREAD], &res);
+				pthread_join(dp_data[bus][vf].tid[TX_THREAD], &res);
+				__ping_result_fifo_cleanup(&dp_data[bus][vf].__result_fifo);
+			}
 		}
 
 		if (cmdline_option.poll_mode == CSM_DP_CH_DATA || cmdline_option.run_both) {
 			struct csm_dp_app_data (*dp_data)[CSM_DP_MAX_VF] = dp_app_data;
-			pthread_join(dp_data[bus][vf].tid[RX_THREAD], &res);
-			pthread_join(dp_data[bus][vf].tid[TX_THREAD], &res);
-			__ping_result_fifo_cleanup(&dp_data[bus][vf].__result_fifo);
-			__csm_cleanup(handle);
+			if (dp_data && dp_data[bus][vf].fd >= 0) {
+				pthread_join(dp_data[bus][vf].tid[RX_THREAD], &res);
+				pthread_join(dp_data[bus][vf].tid[TX_THREAD], &res);
+				__ping_result_fifo_cleanup(&dp_data[bus][vf].__result_fifo);
+			}
 		}
-	}
 
-	return 0;
+		if (cmdline_option.tx_capture)
+			csm_dp_cleanup_capture(handle);
+	}
+	csm_dp_cleanup();
+	return ret;
 }
