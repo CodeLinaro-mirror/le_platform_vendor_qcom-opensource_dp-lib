@@ -705,6 +705,23 @@ unsigned int csm_dp_get_vf_index(uint16_t handle);
 
 /**
  * @brief
+ * Get the base address and length of an already-initialized DP memory
+ * pool. Intended for callers that need to register the pool with their
+ * own DMA/IOMMU (e.g. VFIO) once, up front, rather than per-transaction.
+ *
+ * @param handle - Handle for a csm_dp instance
+ * @param type   - type of DP memory region (as passed to csm_dp_init_mem())
+ * @param base   - [out] pool base address
+ * @param size   - [out] pool length in bytes (kernel-padded; always covers
+ *                 every buffer the pool can hand out)
+ *
+ * @return On success - 0, otherwise negative errno
+ */
+int csm_dp_get_mem_region(uint16_t handle, enum csm_dp_mem_type type,
+			   void **base, size_t *size);
+
+/**
+ * @brief
  * Get the active memory profile from driver
  *
  * This queries the driver to determine which memory profile

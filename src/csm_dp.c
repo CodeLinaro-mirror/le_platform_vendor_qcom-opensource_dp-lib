@@ -1542,6 +1542,55 @@ void csm_dp_cleanup_mem(uint16_t handle, enum csm_dp_mem_type type)
 
 /**
  * @brief
+ * Get the base address and length of an already-initialized DP memory
+ * pool.
+ *
+ * @param handle - Handle for a csm_dp instance
+ * @param type - type of DP memory region (as passed to csm_dp_init_mem())
+ * @param base - [out] pool base address
+ * @param size - [out] pool length in bytes
+ *
+ * @return On success - 0, otherwise failed
+ */
+int csm_dp_get_mem_region(uint16_t handle, enum csm_dp_mem_type type,
+			   void **base, size_t *size)
+{
+	unsigned int bus = csm_dp_get_bus_index(handle);
+	unsigned int vf = csm_dp_get_vf_index(handle);
+	struct csm_dp_mempool_hdl *hdl;
+
+	if (bus >= CSM_DP_MAX_BUS || vf >= CSM_DP_MAX_VF)
+		return -EINVAL;
+
+	if (!base || !size)
+		return -EINVAL;
+
+	*base = NULL;
+	*size = 0;
+
+	if (!csm_dp_is_inited(handle)) {
+		DP_LOG_ERR(handle, "Library is not initialized!\n");
+		return -EAGAIN;
+	}
+
+	if (!csm_dp_mem_type_is_valid(type)) {
+		DP_LOG_ERR(handle, "Invalid memory type %d\n", type);
+		return -EINVAL;
+	}
+
+	pthread_mutex_lock(&__libData[bus][vf].mutex);
+	hdl = __libData[bus][vf].hdl[type];
+	if (hdl) {
+		*base = hdl->mem_hdl.loc.base;
+		*size = (size_t)hdl->mem_hdl.loc.length;
+	}
+	pthread_mutex_unlock(&__libData[bus][vf].mutex);
+
+	return hdl ? 0 : -ENOENT;
+}
+
+/**
+ * @brief
  * Initialize UL for receiving data.
  *
  * There is currently one type of UL datapath: CSM_DP_RX_TYPE_FAPI
