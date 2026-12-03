@@ -83,6 +83,12 @@ struct cmd_option {
 	unsigned int rx_poll_inteval_us;
 	unsigned int num_vf;
 	bool run_both;
+
+	/* per-channel overrides: 0/0.0 = unset, falls back to shared -i / -b */
+	float ctrl_tx_intval_us;
+	float data_tx_intval_us;
+	unsigned int ctrl_tx_bundle;
+	unsigned int data_tx_bundle;
 };
 
 struct dp_ping_pkt_hdr {
@@ -147,6 +153,14 @@ struct csm_dp_app_data {
 	unsigned int rx_affinity;
 	unsigned int tx_affinity;
 	struct csm_dp_profile_params profile_params;  /* Cached profile params from driver */
+
+	/* Resolved per-channel effective TX/RX config, set once in
+	 * create_dp_ping_instance() before thread creation. rx_timeout
+	 * is subsequently adjusted only by this instance's own RX thread.
+	 */
+	float tx_intval_us;
+	unsigned int tx_bundle;
+	unsigned int rx_timeout;
 };
 
 static struct cmd_option cmdline_option = {
@@ -174,6 +188,10 @@ static struct cmd_option cmdline_option = {
 	.rx_poll_inteval_us = DEFAULT_RX_POLL_INTVAL_US,
 	.num_vf = 1,
 	.run_both = 0,
+	.ctrl_tx_intval_us = 0,
+	.data_tx_intval_us = 0,
+	.ctrl_tx_bundle = 0,
+	.data_tx_bundle = 0,
 };
 
 struct csm_dp_cap_defcfg capcfg = {
@@ -211,7 +229,12 @@ static struct csm_dp_app_data (*dp_app_data)[CSM_DP_MAX_VF] = NULL;
 static uint32_t latency_bucket_time[NUM_LAT_BUCKET] = {125, 250, 500, 750, 1000, 1500, 2000, 4000};
 
 static unsigned int rx_affinity = 5;
-static unsigned int tx_affinity = 16;
+#if defined(__aarch64__) || defined(__arm64__)
+#define DP_PING_DEFAULT_TX_AFFINITY 8
+#else
+#define DP_PING_DEFAULT_TX_AFFINITY 16
+#endif
+static unsigned int tx_affinity = DP_PING_DEFAULT_TX_AFFINITY;
 static bool app_initialized_data;
 static bool app_initialized_control;
 static pthread_mutex_t alloc_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -288,37 +311,42 @@ static const char __usage[] = \
 "dp_ping <option>\n"
 "option:\n"
 "TX option:\n"
-"   -b number of packets in one burst (1..64), default 1\n"
+"   -b number of packets in one burst (1..128), default 1\n"
 "   -c packet counter, default infinite\n"
 "   -i TX interval in us (fractional values (>=0) allowed), default 1,000,000 (1 second)\n"
-"   -l TX packet length in bytes, default 1K, max ~2MB\n"
+"   -l TX packet length in bytes, default 1K, max ~2MB (TN) / ~384KB (NTN)\n"
 "   -m enable TX packet mirroring\n"
 "   -C enable TX packet data capture\n"
 "   -G send packet in scatter gather\n"
-"   --buf_size TX memory pool buffer size, default 2K bytes\n"
+"   --buf_size TX memory pool buffer size, default 4K (CONTROL) / 64K (DATA) bytes\n"
 "   --buf_count TX memory pool buffer count, default 4096 buffers\n"
 "   --tx_affinity enable CPU affinity (1..number of available cores) for Tx thread\n"
+"   --ctrl_interval CONTROL channel TX interval (us, >= 0) override, overrides -i (requires CONTROL active: default or -N)\n"
+"   --data_interval DATA channel TX interval (us, >= 0) override, overrides -i (requires DATA active: -P or -N)\n"
+"   --ctrl_burst CONTROL channel packets per burst (1..128) override, overrides -b (requires CONTROL active: default or -N)\n"
+"   --data_burst DATA channel packets per burst (1..128) override, overrides -b (requires DATA active: -P or -N)\n"
 "RX option:\n"
 "   -t timeout in ms, default 2,000\n"
 "   --rx_poll_interval Rx poll interval in us, relevant only with -P, default 125\n"
 "   --rx_affinity enable CPU affinity (1..number of available cores) for Rx thread\n"
 "REPORT option:\n"
-"   -d max pending result\n"
+"   -d max pending result, default 100,000\n"
 "   -p report period in seconds, default 10\n"
 "   -r interval to report in ms\n"
 "   -s use syslog for logging (instead of printf)\n"
 "   -S report tx status statistics\n"
 "General option:\n"
+"   -h print this usage and exit\n"
 "   -v enable verbose logging\n"
 "   -x enable checksum verification\n"
 "   -B bus number, default 0\n"
 "   -D obsolete, see -V\n"
 "   -L print latency statistics for this report period\n"
 "   -P polling mode (Tx/Rx over DATA channel)\n"
-"   -R fill packet payload from randon number generator\n"
-"   -V Virtual function (VF0..3), default 0\n"
-"   -n No of Virtual functions to be run(1..4), default 1\n"
-"   -N run both channels, 0 for one channel, 1 for control & data, default 0\n";
+"   -R fill packet payload from random number generator\n"
+"   -V virtual function (VF0..3), default 0\n"
+"   -n number of virtual functions to run (1..4), default 1\n"
+"   -N run both channels (CONTROL and DATA), default one channel\n";
 
 static inline void __getopt_val(const char *opt, unsigned int *p)
 {
@@ -342,6 +370,23 @@ static inline float __getopt_float(const char *opt)
 		exit(-1);
 	}
 	return val;
+}
+
+static void __resolve_channel_tx_cfg(enum csm_dp_channel mode,
+				      float *tx_intval_us,
+				      unsigned int *tx_bundle)
+{
+	bool is_ctrl = (mode == CSM_DP_CH_CONTROL);
+	float intval = is_ctrl ? cmdline_option.ctrl_tx_intval_us :
+				 cmdline_option.data_tx_intval_us;
+	unsigned int bundle = is_ctrl ? cmdline_option.ctrl_tx_bundle :
+					cmdline_option.data_tx_bundle;
+
+	if (tx_intval_us)
+		*tx_intval_us = (intval != 0.0f) ? intval :
+				cmdline_option.tx_intval_us;
+	if (tx_bundle)
+		*tx_bundle = bundle ? bundle : cmdline_option.tx_bundle;
 }
 
 static int thread_set_affinity(pthread_t thread, uint16_t affinity)
@@ -389,6 +434,7 @@ static int thread_get_affinity(pthread_t thread)
 static void __parse_cmdline(int argc, char *argv[]) {
 	int c;
 	unsigned int v;
+	float f;
 	/* getopt_long stores the option index here. */
 	int option_index = 0;
 	unsigned int numcores = sysconf(_SC_NPROCESSORS_ONLN);
@@ -399,6 +445,10 @@ static void __parse_cmdline(int argc, char *argv[]) {
 		LONG_OPTION_INDEX_RX_POLL_INTERVAL = 2,
 		LONG_OPTION_INDEX_CPU_AFFINITY_TX = 3,
 		LONG_OPTION_INDEX_CPU_AFFINITY_RX = 4,
+		LONG_OPTION_INDEX_CTRL_INTERVAL = 5,
+		LONG_OPTION_INDEX_DATA_INTERVAL = 6,
+		LONG_OPTION_INDEX_CTRL_BURST = 7,
+		LONG_OPTION_INDEX_DATA_BURST = 8,
 	};
 
 	struct option long_options[] = {
@@ -407,10 +457,14 @@ static void __parse_cmdline(int argc, char *argv[]) {
 		{"rx_poll_interval", required_argument, NULL, LONG_OPTION_INDEX_RX_POLL_INTERVAL},
 		{"tx_affinity", required_argument, NULL, LONG_OPTION_INDEX_CPU_AFFINITY_TX},
 		{"rx_affinity", required_argument, NULL, LONG_OPTION_INDEX_CPU_AFFINITY_RX},
+		{"ctrl_interval", required_argument, NULL, LONG_OPTION_INDEX_CTRL_INTERVAL},
+		{"data_interval", required_argument, NULL, LONG_OPTION_INDEX_DATA_INTERVAL},
+		{"ctrl_burst", required_argument, NULL, LONG_OPTION_INDEX_CTRL_BURST},
+		{"data_burst", required_argument, NULL, LONG_OPTION_INDEX_DATA_BURST},
 		{0, 0, 0, 0}
 	};
 
-	while ((c = getopt_long(argc, argv, "l:n:c:t:i:b:r:d:p:B:D:V:svxhmRLSGCPNA:", long_options, &option_index)) != EOF) {
+	while ((c = getopt_long(argc, argv, "l:n:c:t:i:b:r:d:p:B:D:V:svxhmRLSGCPN", long_options, &option_index)) != EOF) {
 		switch (c) {
 		// short options
 		case 'l':
@@ -546,6 +600,37 @@ static void __parse_cmdline(int argc, char *argv[]) {
 				printf("Invalid Rx Affinity, exiting..\n");
 				exit(-1);
 			}
+			break;
+		case LONG_OPTION_INDEX_CTRL_INTERVAL:
+		case LONG_OPTION_INDEX_DATA_INTERVAL:
+			f = __getopt_float(optarg);
+			if (!(f >= 0.0f)) {	/* rejects negative and NaN */
+				printf("Invalid %s Tx interval, ignoring\n"
+				       "Using the global Tx interval (-i) for this channel\n",
+				       (c == LONG_OPTION_INDEX_CTRL_INTERVAL) ? "CONTROL" : "DATA");
+				f = 0.0f;
+			}
+			if (c == LONG_OPTION_INDEX_CTRL_INTERVAL)
+				cmdline_option.ctrl_tx_intval_us = f;
+			else
+				cmdline_option.data_tx_intval_us = f;
+			break;
+		case LONG_OPTION_INDEX_CTRL_BURST:
+		case LONG_OPTION_INDEX_DATA_BURST:
+			__getopt_val(optarg, &v);
+			if (!v) {
+				printf("Invalid per-channel Tx burst, exiting..\n");
+				exit(-1);
+			}
+			if (v > CSM_DP_MAX_IOV_SIZE) {
+				printf("Tx burst: %u > %d, setting Tx burst to %d\n",
+					v, CSM_DP_MAX_IOV_SIZE, CSM_DP_MAX_IOV_SIZE);
+				v = CSM_DP_MAX_IOV_SIZE;
+			}
+			if (c == LONG_OPTION_INDEX_CTRL_BURST)
+				cmdline_option.ctrl_tx_bundle = v;
+			else
+				cmdline_option.data_tx_bundle = v;
 			break;
 		default:
 			printf("%s\n", __usage);
@@ -779,6 +864,7 @@ static int __csm_init(uint16_t handle, enum csm_dp_channel mode)
 	unsigned int bus = csm_dp_get_bus_index(handle);
 	unsigned int vf = csm_dp_get_vf_index(handle);
 	unsigned int last_sg_buf_size;
+	float tx_intval_us;
 	char dev_name[20];
 	int dl_mode = (mode == CSM_DP_CH_CONTROL) ? CSM_DP_MEM_TYPE_DL_CONTROL : CSM_DP_MEM_TYPE_DL_DATA;
 	struct csm_dp_log_cfg log_cfg = {
@@ -838,8 +924,9 @@ static int __csm_init(uint16_t handle, enum csm_dp_channel mode)
 	snprintf(dev_name, sizeof(dev_name), "/dev/csm%d-dp%d",
 		bus, vf);
 
+	__resolve_channel_tx_cfg(mode, &tx_intval_us, NULL);
 	printf("dp_ping packet count %d, packet length %d, interval %.3fus, device %s.\n",
-		cmdline_option.tx_count, cmdline_option.tx_length, cmdline_option.tx_intval_us, dev_name);
+		cmdline_option.tx_count, cmdline_option.tx_length, tx_intval_us, dev_name);
 	printf("%s channel, SG %sabled\n",
 		mode ? "DATA" : "CONTROL", cmdline_option.tx_sg ? "En" : "Dis");
 
@@ -1187,9 +1274,9 @@ static void *__rx_main(void *arg)
 			bus, vf, thread_get_affinity(pthread_self()));
 	}
 
-	if (cmdline_option.rx_timeout < cmdline_option.tx_intval_us + RX_TIMEOUT_GUARD) {
-		cmdline_option.rx_timeout = cmdline_option.tx_intval_us + RX_TIMEOUT_GUARD;
-		printf("rx_timeout adjusted to %dus\n", cmdline_option.rx_timeout);
+	if (dp_data->rx_timeout < dp_data->tx_intval_us + RX_TIMEOUT_GUARD) {
+		dp_data->rx_timeout = dp_data->tx_intval_us + RX_TIMEOUT_GUARD;
+		printf("rx_timeout adjusted to %dus\n", dp_data->rx_timeout);
 	}
 
 	if (!__wait_th_ready())
@@ -1204,8 +1291,8 @@ static void *__rx_main(void *arg)
 		FD_ZERO(&fds);
 		FD_SET(fd, &fds);
 
-		tmval.tv_sec = cmdline_option.rx_timeout / 1000000;
-		tmval.tv_usec = cmdline_option.rx_timeout%1000000;
+		tmval.tv_sec = dp_data->rx_timeout / 1000000;
+		tmval.tv_usec = dp_data->rx_timeout % 1000000;
 
 		ret = select(fd + 1, &fds, NULL, NULL, &tmval);
 
@@ -1415,8 +1502,8 @@ static void *__tx_main(void *arg)
 	uint16_t dp_handle = csm_dp_get_handle(dp_data->fd);
 	struct csm_dp_ioctl_getstats driver_stats = { 0 };
 	struct timespec intval = {
-		(long)cmdline_option.tx_intval_us / 1000000,
-		(long)(cmdline_option.tx_intval_us * 1000) % 1000000000
+		(long)dp_data->tx_intval_us / 1000000,
+		(long)(dp_data->tx_intval_us * 1000) % 1000000000
 	};
 
 	if (dp_handle == INVALID_HANDLE)
@@ -1473,14 +1560,14 @@ static void *__tx_main(void *arg)
 				n = 1;
 			else  {
 				n = cmdline_option.tx_count - dp_data->stats.__ping_count;
-				if (n > cmdline_option.tx_bundle)
-					n = cmdline_option.tx_bundle;
+				if (n > dp_data->tx_bundle)
+					n = dp_data->tx_bundle;
 			}
 		} else {
 			if (cmdline_option.tx_sg)
 				n = 1;
 			else
-				n = cmdline_option.tx_bundle;
+				n = dp_data->tx_bundle;
 		}
 
 		if (__create_ping_pkt(dp_handle, iov, n, iohandle, dp_data))
@@ -1504,7 +1591,7 @@ static void *__tx_main(void *arg)
 			dp_data->stats._num_tx_drop += n;
 
 		dp_data->stats.__ping_count += n;
-		if (cmdline_option.tx_intval_us)
+		if (dp_data->tx_intval_us)
 			nanosleep(&intval, NULL);
 		__free_ping_pkt(dp_handle, iov,
 			(cmdline_option.tx_sg) ? CSM_DP_MAX_SG_IOV_SIZE : n,
@@ -1671,6 +1758,10 @@ static int create_dp_ping_instance(uint16_t handle, enum csm_dp_channel mode)
 	dp_data[bus][vf].stats._max_latency = 0;
 	dp_data[bus][vf].stats._min_latency = UINT64_MAX;
 
+	__resolve_channel_tx_cfg(mode, &dp_data[bus][vf].tx_intval_us,
+				  &dp_data[bus][vf].tx_bundle);
+	dp_data[bus][vf].rx_timeout = cmdline_option.rx_timeout;
+
 	/* Cache profile params once during initialization */
 	if (csm_dp_get_profile_params(handle, &dp_data[bus][vf].profile_params) != 0) {
 		printf("Warning: Failed to get profile params, using platform defaults\n");
@@ -1707,6 +1798,32 @@ static int create_dp_ping_instance(uint16_t handle, enum csm_dp_channel mode)
 	return 0;
 }
 
+/* Reject --ctrl_* / --data_* overrides whose channel is not active
+ * (CONTROL: default mode or -N; DATA: -P or -N). Called right after command
+ * line parsing and before any instance/thread is created, so the user gets a
+ * clear error up front instead of the override being silently ignored.
+ */
+static void __validate_channel_tx_cfg_options(void)
+{
+	bool ctrl_active = (cmdline_option.poll_mode == CSM_DP_CH_CONTROL) ||
+			    cmdline_option.run_both;
+	bool data_active = (cmdline_option.poll_mode == CSM_DP_CH_DATA) ||
+			    cmdline_option.run_both;
+
+	if ((cmdline_option.ctrl_tx_intval_us != 0.0f || cmdline_option.ctrl_tx_bundle) &&
+			!ctrl_active) {
+		printf("--ctrl_* options require the CONTROL channel to be active "
+			"(default mode or -N); not valid with -P alone\n");
+		exit(-1);
+	}
+	if ((cmdline_option.data_tx_intval_us != 0.0f || cmdline_option.data_tx_bundle) &&
+			!data_active) {
+		printf("--data_* options require the DATA channel to be active "
+			"(-P or -N); not valid without -N or -P\n");
+		exit(-1);
+	}
+}
+
 int main(int argc, char *argv[])
 {
 	int ret = 0;
@@ -1719,6 +1836,7 @@ int main(int argc, char *argv[])
 	atexit(cleanup_at_exit);
 
 	__parse_cmdline(argc, argv);
+	__validate_channel_tx_cfg_options();
 
 	bus = cmdline_option.bus_num;
 	vf = cmdline_option.vf_num;
